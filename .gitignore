@@ -1,0 +1,48 @@
+# Binary
+/meridian
+/yundu
+meridian.exe
+*.exe
+
+# Environment / local secrets
+.env
+.env.*
+*.env
+!.env.example
+
+# Database
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Environment / local secrets
+.env
+.env.*
+*.env
+!.env.example
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Codex / local build artifacts
+.codex-remote-attachments/
+.tmp/
+.tmp-*.patch
+.tmp-*.log
+COLLABORATION_RULES.md
+
+# Wiki build and local documentation environment
+/site/
+/.venv-docs/
+__pycache__/
+
+# UI build tooling
+ui/node_modules/

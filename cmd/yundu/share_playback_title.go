@@ -1,0 +1,549 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	playbackTitleLookupTimeout = 6 * time.Second
+	playbackTitleRetryInterval = 30 * time.Second
+	playbackTitleLookupSlots   = 8
+	playbackTitleBodyLimit     = 2 << 20
+	embyTicksPerSecond         = 10_000_000
+)
+
+type playbackTitleIdentity struct {
+	itemID string
+	playID string
+}
+
+func (id playbackTitleIdentity) matches(other playbackTitleIdentity) bool {
+	return id.itemID != "" && id.itemID == other.itemID &&
+		(id.playID == "" || other.playID == "" || id.playID == other.playID)
+}
+
+type playbackTitleReport struct {
+	identity         playbackTitleIdentity
+	start            bool
+	stop             bool
+	at               time.Time
+	positionTicks    int64
+	hasPositionTicks bool
+	positionSeconds  *int64
+	paused           *bool
+}
+
+type playbackTitleReportKey struct{}
+
+type sharePlaybackTitle struct {
+	identity        playbackTitleIdentity
+	metadata        playbackItemMetadata
+	positionSeconds *int64
+	paused          *bool
+	retryAfter      time.Time
+}
+
+type playbackItemMetadata struct {
+	title           string
+	durationSeconds int64
+	itemType        string
+	itemName        string
+	seriesID        string
+	seriesName      string
+	seasonNumber    int
+	episodeNumber   int
+	productionYear  int
+	tmdbID          string
+	imdbID          string
+	seriesTmdbID    string
+	seriesImdbID    string
+	runtimeTicks    int64
+}
+
+type cachedSeriesProvider struct {
+	tmdbID    string
+	imdbID    string
+	expiresAt time.Time
+}
+
+const seriesProviderCacheMaxEntries = 1024
+
+var (
+	seriesProviderCacheMu sync.Mutex
+	seriesProviderCache   = make(map[string]cachedSeriesProvider)
+)
+
+func getCachedSeriesProvider(key string, now time.Time) (cachedSeriesProvider, bool) {
+	seriesProviderCacheMu.Lock()
+	defer seriesProviderCacheMu.Unlock()
+	entry, ok := seriesProviderCache[key]
+	if !ok {
+		return cachedSeriesProvider{}, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(seriesProviderCache, key)
+		return cachedSeriesProvider{}, false
+	}
+	return entry, true
+}
+
+func setCachedSeriesProvider(key string, entry cachedSeriesProvider, now time.Time) {
+	if entry.tmdbID == "" && entry.imdbID == "" {
+		return
+	}
+	seriesProviderCacheMu.Lock()
+	defer seriesProviderCacheMu.Unlock()
+	if len(seriesProviderCache) >= seriesProviderCacheMaxEntries {
+		for k, v := range seriesProviderCache {
+			if !now.Before(v.expiresAt) {
+				delete(seriesProviderCache, k)
+			}
+		}
+		if len(seriesProviderCache) >= seriesProviderCacheMaxEntries {
+			// Evict oldest expiring entry to keep hard memory bound.
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range seriesProviderCache {
+				if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(seriesProviderCache, oldestKey)
+			}
+		}
+	}
+	seriesProviderCache[key] = entry
+}
+
+// Guarded by shareUserRuntime.mu. The previous identity only suppresses late reports.
+type sharePlaybackTitleState struct {
+	current   *sharePlaybackTitle
+	previous  playbackTitleIdentity
+	updatedAt time.Time
+}
+
+func (s *sharePlaybackTitleState) apply(report playbackTitleReport, at time.Time) bool {
+	if at.Before(s.updatedAt) {
+		return false
+	}
+	if at.Sub(s.updatedAt) > sharePlayingIdleTimeout {
+		*s = sharePlaybackTitleState{}
+	}
+
+	if report.stop {
+		if s.ignoresStop(report, at) {
+			return false
+		}
+		if current := s.current; current != nil {
+			s.previous = current.identity
+		} else if report.identity.itemID != "" {
+			s.previous = report.identity
+		}
+		s.current = nil
+		s.updatedAt = at
+		return true
+	}
+
+	if s.current != nil && s.current.identity.matches(report.identity) {
+		if s.current.identity.playID == "" {
+			s.current.identity.playID = report.identity.playID
+		}
+		if report.positionSeconds != nil {
+			s.current.positionSeconds = report.positionSeconds
+		}
+		if report.paused != nil {
+			s.current.paused = report.paused
+		}
+		s.updatedAt = at
+		return true
+	}
+	if !report.start && s.previous.matches(report.identity) {
+		return false
+	}
+	if s.current != nil {
+		s.previous = s.current.identity
+	}
+	s.current = &sharePlaybackTitle{identity: report.identity, positionSeconds: report.positionSeconds, paused: report.paused}
+	s.updatedAt = at
+	return true
+}
+
+func (s *sharePlaybackTitleState) ignoresStop(report playbackTitleReport, at time.Time) bool {
+	if at.Before(s.updatedAt) {
+		return true
+	}
+	current := s.current
+	if current == nil || at.Sub(s.updatedAt) > sharePlayingIdleTimeout {
+		return false
+	}
+	if report.identity.itemID != "" && !current.identity.matches(report.identity) {
+		return true
+	}
+	return report.identity.playID != "" && current.identity.playID != "" && report.identity.playID != current.identity.playID
+}
+
+func readPlaybackTitleReport(r *http.Request) (playbackTitleReport, bool) {
+	report := playbackTitleReport{
+		start: isSharePlaybackStartRequest(r),
+		stop:  isSharePlaybackStoppedRequest(r),
+	}
+	if !report.start && !report.stop && !isSharePlaybackProgressRequest(r) {
+		return report, false
+	}
+
+	payload, complete := readProgressRequestBody(r)
+	var body struct {
+		ItemID        any    `json:"ItemId"`
+		PlaySessionID string `json:"PlaySessionId"`
+		PositionTicks *int64 `json:"PositionTicks"`
+		IsPaused      *bool  `json:"IsPaused"`
+		EventName     string `json:"EventName"`
+	}
+	var itemIDStr string
+	if complete && len(bytes.TrimSpace(payload)) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(payload))
+		dec.UseNumber()
+		if err := dec.Decode(&body); err != nil {
+			return report, report.stop
+		}
+		switch v := body.ItemID.(type) {
+		case string:
+			itemIDStr = strings.TrimSpace(v)
+		case json.Number:
+			itemIDStr = strings.TrimSpace(v.String())
+		}
+	} else if complete && r.URL != nil && r.URL.RawQuery != "" {
+		// Fallback for Emby clients sending playback reports via query parameters.
+		itemIDStr = strings.TrimSpace(queryParamCaseInsensitive(r, "ItemId"))
+		body.PlaySessionID = strings.TrimSpace(queryParamCaseInsensitive(r, "PlaySessionId"))
+		body.EventName = strings.TrimSpace(queryParamCaseInsensitive(r, "EventName"))
+		if rawTicks := strings.TrimSpace(queryParamCaseInsensitive(r, "PositionTicks")); rawTicks != "" {
+			if parsed, err := strconv.ParseInt(rawTicks, 10, 64); err == nil {
+				body.PositionTicks = &parsed
+			}
+		}
+		if rawPaused := strings.TrimSpace(queryParamCaseInsensitive(r, "IsPaused")); rawPaused != "" {
+			p := strings.EqualFold(rawPaused, "true")
+			body.IsPaused = &p
+		}
+		if itemIDStr == "" && body.PositionTicks == nil && !report.stop {
+			return report, false
+		}
+	} else {
+		return report, report.stop
+	}
+	if validPlaybackTitlePathID(itemIDStr) {
+		report.identity.itemID = itemIDStr
+	}
+	if len(body.PlaySessionID) <= progressMaxKeyComponentBytes {
+		report.identity.playID = body.PlaySessionID
+	}
+	if body.PositionTicks != nil && *body.PositionTicks >= 0 {
+		report.positionTicks = *body.PositionTicks
+		report.hasPositionTicks = true
+		seconds := *body.PositionTicks / embyTicksPerSecond
+		report.positionSeconds = &seconds
+	}
+	report.paused = body.IsPaused
+	if report.paused == nil {
+		switch strings.ToLower(body.EventName) {
+		case "pause", "unpause":
+			paused := strings.EqualFold(body.EventName, "pause")
+			report.paused = &paused
+		}
+	}
+	return report, true
+}
+
+func validPlaybackTitlePathID(id string) bool {
+	if id == "" || id == "." || id == ".." || len(id) > progressMaxKeyComponentBytes {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || strings.ContainsRune("-_.+=:", c)) {
+			return false
+		}
+	}
+	return true
+}
+
+func samePlaybackTitleSession(current, expected shareSessionEntry) bool {
+	return current.userID == expected.userID && current.siteID == expected.siteID && current.upstreamUID == expected.upstreamUID &&
+		current.upstreamToken == expected.upstreamToken && current.loginGeneration == expected.loginGeneration &&
+		current.lastSiteSwitchAt.Equal(expected.lastSiteSwitchAt) && current.lastHandoffAt.Equal(expected.lastHandoffAt)
+}
+
+// Prepare the observation after routing and token substitution, then commit it
+// only once the corresponding upstream playback report succeeds.
+func (rt *shareUserRuntime) preparePlaybackTitleReport(inst *ProxyInstance, tokenHash string, r *http.Request) func() {
+	if tokenHash == "" || inst.fetchPlaybackTitle == nil || rt.playbackTitleSlots == nil {
+		return nil
+	}
+	report, ok := r.Context().Value(playbackTitleReportKey{}).(playbackTitleReport)
+	if !ok {
+		return nil
+	}
+	rt.mu.RLock()
+	entry, ok := rt.sessions[tokenHash]
+	rt.mu.RUnlock()
+	if !ok || entry.siteID != inst.Site.ID {
+		return nil
+	}
+
+	background := inst.ctx
+	if egress, ok := edgeEgressTargetFrom(r.Context()); ok {
+		background = withEdgeEgressTarget(background, egress)
+	}
+	clientHdrs := extractShareHandoffClientHeaders(r)
+	clientHdrs.ClientName = firstNonEmptyString(clientHdrs.ClientName, entry.clientName)
+	clientHdrs.DeviceName = firstNonEmptyString(clientHdrs.DeviceName, entry.deviceName)
+	clientHdrs.DeviceID = firstNonEmptyString(clientHdrs.DeviceID, entry.deviceID)
+	if clientHdrs != (shareHandoffClientHeaders{}) {
+		background = context.WithValue(background, shareHandoffClientHeadersKey{}, clientHdrs)
+	}
+	userAgent := r.UserAgent()
+	return func() {
+		rt.trackPlaybackTitle(background, inst, tokenHash, entry, report, userAgent, report.at)
+	}
+}
+
+func (rt *shareUserRuntime) trackPlaybackTitle(ctx context.Context, inst *ProxyInstance, tokenHash string, entry shareSessionEntry, report playbackTitleReport, userAgent string, at time.Time) {
+	rt.mu.Lock()
+	act := rt.activity[tokenHash]
+	if act == nil || !samePlaybackTitleSession(rt.sessions[tokenHash], entry) || at.Before(act.mediaTitle.updatedAt) {
+		rt.mu.Unlock()
+		return
+	}
+	if report.identity.itemID == "" && !report.stop {
+		current := act.mediaTitle.current
+		if current != nil && at.Sub(act.mediaTitle.updatedAt) <= sharePlayingIdleTimeout &&
+			(report.identity.playID == "" || report.identity.playID == current.identity.playID) {
+			report.identity.itemID = current.identity.itemID
+		}
+	}
+	if (report.identity.itemID != "" || report.stop) && !act.mediaTitle.apply(report, at) {
+		rt.mu.Unlock()
+		return
+	}
+	current := act.mediaTitle.current
+	// Pause state and concurrency slot ownership are managed solely by
+	// acquireRequestActivityForSite; title tracking reads the settled state.
+	if !report.stop && act.pausedSince.IsZero() {
+		if user := rt.users[entry.userID]; user != nil {
+			user.lastWatchedMS = max(user.lastWatchedMS, at.UnixMilli())
+		}
+	}
+	now := time.Now()
+	if current == nil || !current.identity.matches(report.identity) || current.metadata != (playbackItemMetadata{}) || now.Before(current.retryAfter) {
+		rt.mu.Unlock()
+		return
+	}
+	select {
+	case rt.playbackTitleSlots <- struct{}{}:
+		current.retryAfter = now.Add(playbackTitleRetryInterval)
+	default:
+		rt.mu.Unlock()
+		return
+	}
+	rt.mu.Unlock()
+
+	go func() {
+		defer func() { <-rt.playbackTitleSlots }()
+		lookupCtx, cancel := context.WithTimeout(ctx, playbackTitleLookupTimeout)
+		defer cancel()
+		metadata := inst.fetchPlaybackTitle(lookupCtx, entry.upstreamUID, entry.upstreamToken, report.identity.itemID, userAgent)
+		if metadata == (playbackItemMetadata{}) || lookupCtx.Err() != nil {
+			return
+		}
+		rt.mu.Lock()
+		if act := rt.activity[tokenHash]; act != nil && act.mediaTitle.current == current && samePlaybackTitleSession(rt.sessions[tokenHash], entry) {
+			current.metadata = metadata
+		}
+		rt.mu.Unlock()
+		rt.enrichWatchHistoryFromMetadata(ctx, inst, tokenHash, entry.userID, entry.siteID, report.identity.itemID, metadata, userAgent)
+	}()
+}
+
+func newPlaybackTitleFetchFunc(transport http.RoundTripper, target *url.URL, policy UAHeaderPolicy, headers upstreamHeaderPolicy) func(context.Context, string, string, string, string) playbackItemMetadata {
+	return newDynamicPlaybackTitleFetchFunc(transport, func() *url.URL { return target }, policy, headers)
+}
+
+func newDynamicPlaybackTitleFetchFunc(transport http.RoundTripper, targetFn func() *url.URL, policy UAHeaderPolicy, headers upstreamHeaderPolicy) func(context.Context, string, string, string, string) playbackItemMetadata {
+	client := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	return func(ctx context.Context, upstreamUID, token, itemID, userAgent string) playbackItemMetadata {
+		target := targetFn()
+		if target == nil || token == "" || !validPlaybackTitlePathID(upstreamUID) || !validPlaybackTitlePathID(itemID) {
+			return playbackItemMetadata{}
+		}
+		endpoint := *target
+		endpoint.Path = singleJoiningSlash(target.Path, "/Users/"+upstreamUID+"/Items/"+itemID)
+		endpoint.RawPath = ""
+		endpoint.RawQuery = ""
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+		if err != nil {
+			return playbackItemMetadata{}
+		}
+		clientHdrs := shareHandoffClientHeadersFromContext(ctx)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Accept-Encoding", "gzip")
+		req.Header.Set("User-Agent", sanitizeShareHandoffUserAgent(firstNonEmptyString(userAgent, clientHdrs.UserAgent)))
+		authClient := quoteEmbyAuthValue(clientHdrs.ClientName, defaultUpstreamEmbyClient)
+		authDevice := quoteEmbyAuthValue(clientHdrs.DeviceName, defaultUpstreamEmbyDevice)
+		rawDeviceID := strings.TrimSpace(clientHdrs.DeviceID)
+		if rawDeviceID == "" {
+			rawDeviceID = newNeutralEmbyDeviceID()
+		}
+		authDeviceID := quoteEmbyAuthValue(rawDeviceID, defaultUpstreamEmbyDevice)
+		authVersion := quoteEmbyAuthValue(clientHdrs.ClientVersion, defaultUpstreamEmbyClientVersion)
+		req.Header.Set("X-Emby-Authorization", fmt.Sprintf(
+			`MediaBrowser Client="%s", Device="%s", DeviceId="%s", Version="%s"`,
+			authClient, authDevice, authDeviceID, authVersion,
+		))
+		req.Header.Set("X-Emby-Token", token)
+		applyUAHeaderPolicy(req.Header, policy)
+		headers.apply(req.Header, &endpoint)
+		// #nosec G704 -- the authority comes from the site configuration; validated identifiers only extend its path and redirects are disabled.
+		resp, err := client.Do(req)
+		if err != nil {
+			return playbackItemMetadata{}
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return playbackItemMetadata{}
+		}
+
+		var bodyReader io.Reader = resp.Body
+		if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+			gr, gerr := gzip.NewReader(resp.Body)
+			if gerr != nil {
+				return playbackItemMetadata{}
+			}
+			defer gr.Close()
+			bodyReader = gr
+		}
+		data, err := io.ReadAll(io.LimitReader(bodyReader, playbackTitleBodyLimit+1))
+		if err != nil || len(data) > playbackTitleBodyLimit {
+			return playbackItemMetadata{}
+		}
+		var item struct {
+			Type              string
+			Name              string
+			SeriesId          string
+			SeriesName        string
+			ParentIndexNumber *int
+			IndexNumber       *int
+			ProductionYear    int
+			ProviderIds       map[string]any
+			RunTimeTicks      int64
+		}
+		if json.Unmarshal(data, &item) != nil {
+			return playbackItemMetadata{}
+		}
+		tmdbID, imdbID := extractProviderIDsFromMap(item.ProviderIds)
+		itemName := strings.TrimSpace(item.Name)
+		seriesName := strings.TrimSpace(item.SeriesName)
+		seriesID := strings.TrimSpace(item.SeriesId)
+		if !validPlaybackTitlePathID(seriesID) {
+			seriesID = ""
+		}
+		var seriesTmdbID, seriesImdbID string
+		if (strings.EqualFold(item.Type, "Episode") || strings.EqualFold(item.Type, "Season")) && seriesID != "" {
+			now := time.Now()
+			cacheKey := target.String() + "|" + seriesID
+			if entry, ok := getCachedSeriesProvider(cacheKey, now); ok {
+				seriesTmdbID = entry.tmdbID
+				seriesImdbID = entry.imdbID
+			}
+			if seriesTmdbID == "" && seriesImdbID == "" {
+				sEnd := *target
+				sEnd.Path = singleJoiningSlash(target.Path, "/Users/"+upstreamUID+"/Items/"+seriesID)
+				sEnd.RawPath = ""
+				sEnd.RawQuery = ""
+				if sReq, sErr := http.NewRequestWithContext(ctx, http.MethodGet, sEnd.String(), nil); sErr == nil {
+					sReq.Header = req.Header.Clone()
+					// #nosec G704 -- authority comes from the configured site target; validated seriesID only extends its path and redirects are disabled.
+					if sResp, doErr := client.Do(sReq); doErr == nil {
+						if sResp.StatusCode == http.StatusOK {
+							if sData, rErr := readDecompressedLimited(sResp, playbackTitleBodyLimit); rErr == nil {
+								var sObj struct {
+									ProviderIds map[string]any
+								}
+								if json.Unmarshal(sData, &sObj) == nil {
+									seriesTmdbID, seriesImdbID = extractProviderIDsFromMap(sObj.ProviderIds)
+								}
+							}
+						}
+						_ = sResp.Body.Close()
+					}
+				}
+				setCachedSeriesProvider(cacheKey, cachedSeriesProvider{
+					tmdbID:    seriesTmdbID,
+					imdbID:    seriesImdbID,
+					expiresAt: now.Add(24 * time.Hour),
+				}, now)
+			}
+		}
+		seasonNum := 0
+		if item.ParentIndexNumber != nil && *item.ParentIndexNumber >= 0 {
+			seasonNum = *item.ParentIndexNumber
+		} else if strings.EqualFold(item.Type, "Season") && item.IndexNumber != nil && *item.IndexNumber > 0 {
+			seasonNum = *item.IndexNumber
+		}
+		episodeNum := 0
+		if item.IndexNumber != nil && *item.IndexNumber > 0 {
+			episodeNum = *item.IndexNumber
+		}
+		title := itemName
+		if strings.EqualFold(item.Type, "Episode") {
+			if seriesName != "" {
+				title = seriesName
+			}
+			if title != "" && item.ParentIndexNumber != nil && *item.ParentIndexNumber >= 0 && item.IndexNumber != nil && *item.IndexNumber > 0 {
+				title += fmt.Sprintf(" S%02dE%02d", *item.ParentIndexNumber, *item.IndexNumber)
+			}
+		}
+		if len(title) > 512 {
+			title = ""
+		}
+		if len(itemName) > 512 {
+			itemName = itemName[:512]
+		}
+		if len(seriesName) > 512 {
+			seriesName = seriesName[:512]
+		}
+		return playbackItemMetadata{
+			title:           title,
+			durationSeconds: max(0, item.RunTimeTicks/embyTicksPerSecond),
+			itemType:        strings.TrimSpace(item.Type),
+			itemName:        itemName,
+			seriesID:        seriesID,
+			seriesName:      seriesName,
+			seasonNumber:    seasonNum,
+			episodeNumber:   episodeNum,
+			productionYear:  item.ProductionYear,
+			tmdbID:          tmdbID,
+			imdbID:          imdbID,
+			seriesTmdbID:    seriesTmdbID,
+			seriesImdbID:    seriesImdbID,
+			runtimeTicks:    max(int64(0), item.RunTimeTicks),
+		}
+	}
+}
